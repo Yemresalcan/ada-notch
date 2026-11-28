@@ -30,6 +30,7 @@ use crate::worker::{self, Peek, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
 
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const SCROLL_THRESHOLD: f32 = 2.0;
 const TIMER_ANIM: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_COLLAPSE: usize = 3;
@@ -90,6 +91,7 @@ struct App {
     /// Feature id of each entry in `pages` (same order).
     page_ids: Vec<&'static str>,
     current: usize,
+    scroll_accumulator: f32,
     battery: Battery,
     minute: u16,
     mascot: Mascot,
@@ -424,7 +426,9 @@ impl App {
             ctx.fill_notch(panel, bottom, ear, theme::BG);
 
             let st = unsafe { GetLocalTime() };
-            let clock = format!("{:02}:{:02}", st.wHour, st.wMinute);
+            let hour12 = match st.wHour % 12 { 0 => 12, h => h };
+            let meridiem = if st.wHour < 12 { "AM" } else { "PM" };
+            let clock = format!("{:02}:{:02} {}", hour12, st.wMinute, meridiem);
 
             let collapsed_alpha = (1.0 - t / 0.45).clamp(0.0, 1.0) * (1.0 - peek_t / 0.45).clamp(0.0, 1.0);
             if collapsed_alpha > 0.01 {
@@ -1002,17 +1006,58 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_LBUTTONDOWN => app.on_button(point_from_lparam(lparam, app.scale), true, false),
             WM_LBUTTONDBLCLK => app.on_button(point_from_lparam(lparam, app.scale), true, true),
             WM_LBUTTONUP => app.on_button(point_from_lparam(lparam, app.scale), false, false),
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
-                let mut pt = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
-                unsafe {
-                    let _ = ScreenToClient(hwnd, &mut pt);
-                }
-                let pt = Point { x: pt.x as f32 / app.scale, y: pt.y as f32 / app.scale };
-                if app.is_expanded() && app.page_mouse(Mouse::Wheel(pt, delta)) && !app.animating {
-                    app.redraw();
+WM_MOUSEWHEEL => {
+    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
+
+    let mut pt = POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32
+    };
+
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+
+    let pt = Point {
+        x: pt.x as f32 / app.scale,
+        y: pt.y as f32 / app.scale
+    };
+
+    if app.is_expanded() {
+        let consumed = app.page_mouse(Mouse::Wheel(pt, delta));
+
+        if consumed {
+            app.scroll_accumulator = 0.0;
+
+            if !app.animating {
+                app.redraw();
+            }
+        } else if delta != 0.0 {
+            app.scroll_accumulator += delta;
+
+            if app.scroll_accumulator.abs() >= SCROLL_THRESHOLD {
+                let direction: isize = if app.scroll_accumulator > 0.0 {
+                    -1
+                } else {
+                    1
+                };
+
+                app.scroll_accumulator = 0.0;
+
+                let count = app.pages.len() as isize;
+
+                if count > 0 {
+                    let next = (app.current as isize + direction)
+                        .rem_euclid(count) as usize;
+
+                    app.go_to(next);
                 }
             }
+        }
+    } else {
+        app.scroll_accumulator = 0.0;
+    }
+}
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     app.on_char(ch);
@@ -1111,6 +1156,7 @@ pub fn run() -> Result<()> {
             pages: Vec::new(),
             page_ids: Vec::new(),
             current: 0,
+            scroll_accumulator: 0.0,
             battery: read_battery(),
             minute: GetLocalTime().wMinute,
             mascot: Mascot::new(),
